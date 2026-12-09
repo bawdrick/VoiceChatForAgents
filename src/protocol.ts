@@ -32,4 +32,10 @@ export type RelayToBrowser =
   | { type: "ack"; cid: string; delivered: boolean }
   | { type: "agent"; online: boolean }
   | { type: "say"; text: string; seq: number }
+  /**
+   * "The machine got your message", sent by `listen --ack` without any model in
+   * the loop. Not an answer: the phone neither ends its wait on it nor speaks it
+   * over a reading that is already going, which a second `say` would cut off.
+   */
+  | { type: "receipt"; text: string }
   | { type: "closed"; reason: "dropped" | "expired" };

@@ -184,6 +184,16 @@ export class SessionDO extends DurableObject<Env> {
     const text = normalizeSpeech(await request.text());
     if (!text) return json({ delivered: false, reason: "empty" });
 
+    // A receipt rides the same authenticated endpoint but is its own message
+    // type, so the phone can tell "it arrived" from an answer. The `kind` in the
+    // reply lets the agent side notice a relay that predates receipts: that one
+    // ignores the parameter and reads the text out as an ordinary answer.
+    if (new URL(request.url).searchParams.get("kind") === "receipt") {
+      const delivered = this.broadcastToBrowser({ type: "receipt", text });
+      await this.touch();
+      return json({ delivered, kind: "receipt" });
+    }
+
     meta.seq += 1;
     const delivered = this.broadcastToBrowser({ type: "say", text, seq: meta.seq });
     await this.touch();

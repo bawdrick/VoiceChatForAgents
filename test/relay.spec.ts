@@ -128,6 +128,55 @@ describe("relay", () => {
     });
   });
 
+  it("carries a receipt as its own message type, apart from answers", async () => {
+    const session = await newSession();
+    const cookie = await pair(session);
+    const browser = await openSocket(browserUrl(session), { cookie });
+    const browserReader = read(browser);
+    expect(JSON.parse(await browserReader.next()).type).toBe("ready");
+
+    const receipt = await SELF.fetch(`${ORIGIN}/api/say?s=${session.session_id}&kind=receipt`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${session.agent_token}` },
+      body: "Vettem.",
+    });
+    // The kind in the reply is how `listen --ack` tells this relay from an older one.
+    expect(await receipt.json()).toEqual({ delivered: true, kind: "receipt" });
+    expect(JSON.parse(await browserReader.next())).toEqual({ type: "receipt", text: "Vettem." });
+
+    // A receipt is not an answer, so it does not use up an answer number.
+    await SELF.fetch(`${ORIGIN}/api/say?s=${session.session_id}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${session.agent_token}` },
+      body: "Kész.",
+    });
+    expect(JSON.parse(await browserReader.next())).toEqual({ type: "say", text: "Kész.", seq: 1 });
+  });
+
+  it("treats an unknown kind as an ordinary answer and refuses a receipt without the token", async () => {
+    const session = await newSession();
+    const cookie = await pair(session);
+    const browser = await openSocket(browserUrl(session), { cookie });
+    const browserReader = read(browser);
+    expect(JSON.parse(await browserReader.next()).type).toBe("ready");
+
+    const unknown = await SELF.fetch(`${ORIGIN}/api/say?s=${session.session_id}&kind=whatever`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${session.agent_token}` },
+      body: "Rendes válasz.",
+    });
+    expect(await unknown.json()).toEqual({ delivered: true });
+    expect(JSON.parse(await browserReader.next()).type).toBe("say");
+
+    const forged = await SELF.fetch(`${ORIGIN}/api/say?s=${session.session_id}&kind=receipt`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${"x".repeat(43)}` },
+      body: "Vettem.",
+    });
+    expect(forged.status).toBe(404);
+    await browserReader.silentFor(150);
+  });
+
   it("drops an utterance while the agent is away instead of buffering it", async () => {
     const session = await newSession();
     const cookie = await pair(session);

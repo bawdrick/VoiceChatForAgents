@@ -279,6 +279,10 @@ body {
   border: 1px solid var(--bad);
 }
 
+.msg-foot .receipt {
+  color: var(--good);
+}
+
 .replay {
   border: none;
   background: transparent;

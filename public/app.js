@@ -154,6 +154,7 @@
     wakeLock: null,
     cid: 0,
     pending: new Map(),
+    unreceipted: [], // bubbles sent and not yet confirmed by the machine, oldest first
   };
 
   const STATUS = {
@@ -525,8 +526,38 @@
     }
     const cid = String(++app.cid);
     app.pending.set(cid, { entry, text });
+    app.unreceipted.push(entry);
+    if (app.unreceipted.length > 20) app.unreceipted.shift();
     app.socket.send(JSON.stringify({ type: "utterance", cid, text }));
     startWaiting();
+  }
+
+  /**
+   * The machine confirms, without a model, that a message reached it. Shown on
+   * the oldest unconfirmed bubble, and spoken only when that cannot hurt: never
+   * over a reading in progress (speak() would cancel it), and never while the
+   * user is dictating again (the echo guard would throw those words away).
+   */
+  function receive(text) {
+    const entry = app.unreceipted.shift();
+    if (entry) {
+      const mark = document.createElement("span");
+      mark.className = "receipt";
+      mark.textContent = "✓ megkapta";
+      entry.foot.appendChild(mark);
+    }
+    const busy =
+      app.speaking ||
+      (window.speechSynthesis && (window.speechSynthesis.speaking || window.speechSynthesis.pending));
+    if (busy) {
+      diag("nyugta felolvasás közben: csak jelölve");
+      return;
+    }
+    if (app.interim || dom.input.value.trim()) {
+      diag("nyugta diktálás közben: csak jelölve");
+      return;
+    }
+    speak(text);
   }
 
   function startWaiting() {
@@ -617,11 +648,18 @@
         const pending = app.pending.get(message.cid);
         app.pending.delete(message.cid);
         if (pending && !message.delivered) {
+          // No receipt will come for this one, so it must not take the next.
+          const index = app.unreceipted.indexOf(pending.entry);
+          if (index !== -1) app.unreceipted.splice(index, 1);
           markFailed(pending.entry, pending.text);
           stopWaiting();
         }
         break;
       }
+      case "receipt":
+        // Not an answer: the wait for one goes on.
+        receive(message.text);
+        break;
       case "say":
         stopWaiting();
         addMessage("theirs", message.text);

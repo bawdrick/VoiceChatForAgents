@@ -3,6 +3,7 @@
 //
 //   node agent/voice.mjs start            open a session, print the QR code
 //   node agent/voice.mjs listen           stream what the phone says, one line each
+//        [--ack] [--ack-text "..."]       and confirm each one to the phone, no model involved
 //   node agent/voice.mjs say "..."        read something out on the phone
 //   node agent/voice.mjs drop             close the session
 //   node agent/voice.mjs status           list the sessions this machine opened
@@ -23,6 +24,23 @@ const STORE_DIR = join(
 );
 const KEEPALIVE_MS = 60_000;
 const MAX_BACKOFF_MS = 30_000;
+const DEFAULT_ACK_TEXT = "Vettem.";
+const ACK_TIMEOUT_MS = 10_000;
+
+const USAGE = `Usage: node agent/voice.mjs <command> [--session <id>]
+
+  start                       open a session, print the QR code and the commands
+  listen [--ack] [--ack-text <text>]
+                              print what the phone says, one line per message.
+                              --ack confirms every message to the phone at once,
+                              without a model ("${DEFAULT_ACK_TEXT}" unless --ack-text);
+                              the phone never speaks it over a reading in progress
+  say [text]                  read text out on the phone (stdin when no text)
+  drop                        close the session for good
+  status                      list the sessions this machine opened
+
+--help prints this and touches no session.
+`;
 
 const EXIT_OK = 0;
 const EXIT_USAGE = 2;
@@ -157,8 +175,8 @@ async function cmdStart() {
     `  ${session.pair_url}`,
     "",
     ...(image ? ["QR code as an image (block characters do not survive every viewer):", `  ${image}`, ""] : []),
-    "Monitor this command in the Claude Code session:",
-    `  node "${script}" listen --session ${session.session_id} 2>>"${errFile}"`,
+    "Monitor this command in the Claude Code session (--ack confirms each message to the phone):",
+    `  node "${script}" listen --session ${session.session_id} --ack 2>>"${errFile}"`,
     "",
     "Speak an answer (whole reply in one call, stdin keeps accents intact):",
     `  node "${script}" say --session ${session.session_id} "Kész van."`,
@@ -201,8 +219,54 @@ async function printQr(text) {
 
 // ------------------------------------------------------------------- listen
 
+function receiptUrl(session) {
+  const url = new URL(session.say_url);
+  url.searchParams.set("kind", "receipt");
+  return url.toString();
+}
+
+/**
+ * Returns a function that tells the phone a message arrived. Fire and forget:
+ * the listener never waits for it, and a failure is a line on stderr, never on
+ * stdout and never a reason to stop listening.
+ */
+function makeAcknowledger(session, text) {
+  const url = receiptUrl(session);
+  const body = Buffer.from(text, "utf8");
+  let warnedOldRelay = false;
+  return () => {
+    fetch(url, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${session.agent_token}`,
+        "content-type": "text/plain; charset=utf-8",
+      },
+      body,
+      signal: AbortSignal.timeout(ACK_TIMEOUT_MS),
+    })
+      .then(async (response) => {
+        if (!response.ok) {
+          process.stderr.write(`ack not sent: HTTP ${response.status}\n`);
+          return;
+        }
+        const reply = await response.json().catch(() => ({}));
+        if (reply.kind !== "receipt" && !warnedOldRelay) {
+          warnedOldRelay = true;
+          process.stderr.write(
+            "ack: the relay predates receipts, so the phone read it out as an ordinary answer " +
+              "(it can cut a reading short); deploy the Worker to fix that\n",
+          );
+        }
+        if (!reply.delivered) process.stderr.write("ack: no phone connected\n");
+      })
+      .catch((error) => process.stderr.write(`ack failed: ${error.message}\n`));
+  };
+}
+
 function cmdListen(args) {
   const session = resolveSession(args.session);
+  const acknowledge = args.ack ? makeAcknowledger(session, args.ackText ?? DEFAULT_ACK_TEXT) : null;
+  if (acknowledge) process.stderr.write(`ack on: every message is confirmed with "${args.ackText ?? DEFAULT_ACK_TEXT}"\n`);
   let attempt = 0;
   let stopping = false;
 
@@ -243,8 +307,13 @@ function cmdListen(args) {
     socket.addEventListener("message", (event) => {
       const text = typeof event.data === "string" ? event.data : "";
       if (!text) return;
-      // The contract: one frame, one line, nothing added.
-      process.stdout.write(`${text.replace(/[\r\n]+/g, " ")}\n`);
+      // The contract: one frame, one line, nothing added. The receipt goes out
+      // only once the line is handed to whoever reads stdout, so "Vettem." means
+      // it reached the session, not merely this process.
+      process.stdout.write(
+        `${text.replace(/[\r\n]+/g, " ")}\n`,
+        acknowledge ? (error) => (error ? process.stderr.write(`no ack, stdout failed: ${error.message}\n`) : acknowledge()) : undefined,
+      );
     });
 
     socket.addEventListener("error", () => {
@@ -341,17 +410,35 @@ function cmdStatus() {
 
 // --------------------------------------------------------------------- main
 
-function parseArgs(argv) {
-  const args = { session: null, rest: [] };
+function parseArgs(command, argv) {
+  const args = { session: null, rest: [], ack: false, ackText: null, help: false };
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--session" || argv[i] === "-s") args.session = argv[++i];
-    else args.rest.push(argv[i]);
+    const arg = argv[i];
+    if (arg === "--session" || arg === "-s") args.session = argv[++i];
+    // Only listen knows these, so the text of a `say` is never eaten by them.
+    else if (command === "listen" && arg === "--ack") args.ack = true;
+    else if (command === "listen" && arg === "--ack-text") {
+      args.ack = true;
+      args.ackText = argv[++i] ?? "";
+    } else args.rest.push(arg);
   }
+  // `say --help` alone is a question, not something to read out; any other
+  // `say` text is left alone, whatever it contains.
+  const asksHelp = (a) => a === "--help" || a === "-h";
+  args.help = command === "say" ? args.rest.length === 1 && asksHelp(args.rest[0]) : args.rest.some(asksHelp);
   return args;
 }
 
 const [command, ...rawArgs] = process.argv.slice(2);
-const args = parseArgs(rawArgs);
+const args = parseArgs(command, rawArgs);
+
+// Answered before any session is touched: `listen --help` used to start a
+// listener, which took the stream over from the live one.
+if (args.help || command === "--help" || command === "-h" || command === "help") {
+  process.stdout.write(USAGE);
+  process.exit(EXIT_OK);
+}
+if (args.ack && !(args.ackText ?? DEFAULT_ACK_TEXT).trim()) fail("--ack-text needs a text.", EXIT_USAGE);
 
 switch (command) {
   case "start":
@@ -370,5 +457,5 @@ switch (command) {
     cmdStatus();
     break;
   default:
-    fail("Usage: node agent/voice.mjs start|listen|say|drop|status [--session <id>]");
+    fail(USAGE.trimEnd());
 }

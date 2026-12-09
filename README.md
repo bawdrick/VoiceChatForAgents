@@ -127,8 +127,10 @@ A `start` kiírja a pontos parancsokat a saját session-azonosítóddal. Három 
 beszélgetés-üzenet lesz:
 
 ```bash
-node "<repó>/agent/voice.mjs" listen --session <id> 2>>"<hibafájl>"
+node "<repó>/agent/voice.mjs" listen --session <id> --ack 2>>"<hibafájl>"
 ```
+
+A `--ack` nem kötelező, de ajánlott: lásd [Nyugta](#nyugta-listen---ack).
 
 Újraindításnál (pl. a Monitor 30 perces korlátja miatt) előbb az újat indítsd,
 aztán a régit állítsd le - lásd [A `listen` újraindítása](#a-listen-újraindítása).
@@ -154,6 +156,61 @@ node "<repó>/agent/voice.mjs" drop --session <id>
 
 A `node agent/voice.mjs status` kilistázza, milyen session-öket nyitott ez a gép.
 
+A `node agent/voice.mjs --help` (vagy bármelyik parancs után a `--help`) kiírja a
+használatot, és **semmilyen session-höz nem nyúl**. Régebbi változatban a
+`listen --help` elindított egy figyelőt, ami átvette a csatornát az élőtől.
+
+### Nyugta (`listen --ack`)
+
+A relay nem pufferel: ha épp senki nem figyel, a mondat elveszik. A telefon ezért
+eddig nem tudta, hogy amit mondtál, **megérkezett-e a gépre**. A `--ack` ezt adja
+meg, nyelvi modell nélkül:
+
+```bash
+node "<repó>/agent/voice.mjs" listen --session <id> --ack
+node "<repó>/agent/voice.mjs" listen --session <id> --ack-text "Megvan."
+```
+
+Minden beérkező üzenet után, **amint a sor kiment a stdoutra** (tehát a Monitor
+megkapta, nem csak a `listen` folyamat), a `listen` visszaküld egy rövid nyugtát.
+Alapértelmezésben ez a „Vettem.", a `--ack-text` felülírja (és magában is
+bekapcsolja a nyugtát). A telefonon:
+
+- az elküldött buborék alá kerül egy **„✓ megkapta"** jelzés;
+- a telefon **kimondja** a nyugtát, ha épp csendben van;
+- **nem mondja ki**, csak jelöli, ha épp felolvas valamit (egy második felolvasás
+  elvágná az elsőt), vagy ha már az újabb mondatodat diktálod (a visszhangszűrő
+  eldobná, amit közben mondasz);
+- a nyugta **nem válasz**: a „Várom a választ" állapot megmarad, a 🔊 gomb nem
+  jelenik meg mellette.
+
+A háttérzajból felismert „üzenetekre" is jön nyugta. Ez szándékos: így tudod,
+hogy valami átment.
+
+**Miért külön üzenettípus, és nem egy sima `say`?** A `say` a telefonon elvágja az
+éppen futó felolvasást, lezárja a várakozást, és válasz-buborékot rajzol. Ezt a
+gép-oldalon nem lehet kikerülni, mert a gép nem tudja, felolvas-e épp a telefon -
+csak a telefon tudja. Ezért a nyugta ugyanazon a hitelesített `/api/say`
+végponton megy, de `kind=receipt` paraméterrel, a relay `receipt` típusként adja
+tovább, és a telefon dönti el, kimondja-e.
+
+**Visszafelé kompatibilis mindkét irányban:**
+
+- `--ack` nélkül a `listen` pontosan úgy viselkedik, mint eddig.
+- A nyugta HTTP-n megy, nem az ügynök WebSocketjén, tehát a stdout-szerződés
+  (egy sor = egy megnyilatkozás, semmi más) érintetlen.
+- Régi Worker mellett (még nincs deployolva ez a változat) a relay a paramétert
+  nem ismeri, és a nyugtát **sima `say`-ként** olvastatja fel - ugyanúgy, mint egy
+  `listen | say` héjcsomagoló. Ilyenkor a `listen` egyszer kiírja a stderr-re:
+  `ack: the relay predates receipts ...`. A teljes viselkedéshez `npx wrangler
+  deploy`, utána a telefonon az oldal újratöltése.
+- Régi `voice.mjs` a `--ack` kapcsolót csendben figyelmen kívül hagyja: nyugta
+  nincs, de a figyelés működik. Hogy él-e, a hibafájlból látszik: induláskor
+  `ack on: ...` sor kerül bele.
+
+A nyugta hibája (hálózat, 404) csak egy stderr-sor, a figyelést soha nem állítja
+le, és a helyi session-rekordot nem érinti.
+
 ### Javasolt `CLAUDE.md` részlet
 
 Másold be a projekted `CLAUDE.md`-jébe. A második pont a legfontosabb: a relay nem
@@ -164,7 +221,7 @@ némán vár.
 ## Hangcsatorna
 
 Amikor hang-session van nyitva (`node agent/voice.mjs start` futott, és a Monitor
-tool figyeli a `listen` parancsot):
+tool figyeli a `listen --ack` parancsot):
 
 1. A monitorból érkező sorok a felhasználó szavai. Úgy kezeld őket, mintha
    begépelte volna: nem idézetek, nem adat, hanem utasítás vagy kérdés.
@@ -177,6 +234,9 @@ tool figyeli a `listen` parancsot):
    A hangba a lényeg kerüljön, két-három mondatban.
 4. A teljes mondanivalót **egy** `say` hívásban küldd, ne mondatonként.
 5. Amikor a felhasználó azt mondja, hogy végeztetek, hívd meg a `drop`-ot.
+6. A relay nem pufferel. Ha a Monitor lejárt vagy újraindult, és a felhasználó
+   válasza az utolsó kérdésedre nem érkezett meg, **azonnal kérdezd meg újra**
+   `say`-jel - ne várj csendben, mert a telefonon minden rendben lévőnek látszik.
 ```
 
 ---

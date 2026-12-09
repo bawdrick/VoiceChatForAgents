@@ -238,7 +238,9 @@ async function say(request: Request, env: Env, url: URL): Promise<Response> {
   const token = bearer(request);
   if (!looksLikeToken(sessionId) || !looksLikeToken(token)) return notFound();
 
-  const response = await toObject(env, sessionId, "/say", {
+  // Only the one known value is passed on; anything else is an ordinary answer.
+  const path = url.searchParams.get("kind") === "receipt" ? "/say?kind=receipt" : "/say";
+  const response = await toObject(env, sessionId, path, {
     method: "POST",
     headers: { "x-vc-token": token, "content-type": "text/plain; charset=utf-8" },
     body: await request.text(),
